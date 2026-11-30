@@ -22,7 +22,9 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
+import javax.imageio.ImageIO;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
@@ -274,9 +276,7 @@ public class UserService {
             throw new IllegalArgumentException("이미 프로필 이미지가 등록되어 있습니다.");
         }
 
-        if (file.isEmpty()) {
-            throw new IllegalArgumentException("이미지 파일을 선택해 주세요.");
-        }
+        validateProfileImage(file);
 
         String objectName = gcsService.upload(file);
 
@@ -294,9 +294,7 @@ public class UserService {
             throw new IllegalArgumentException("등록된 프로필 이미지가 없습니다.");
         }
 
-        if (file.isEmpty()) {
-            throw new IllegalArgumentException("이미지 파일을 선택해 주세요.");
-        }
+        validateProfileImage(file);
 
         String objectName = gcsService.upload(file);
 
@@ -310,5 +308,34 @@ public class UserService {
                     }
                 }
         );
+    }
+
+    private void validateProfileImage(MultipartFile file) {
+        if (file.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "이미지 파일을 선택해 주세요."
+            );
+        }
+
+        String contentType = file.getContentType();
+
+        if (!"image/jpeg".equals(contentType)
+                && !"image/png".equals(contentType)) {
+            throw new IllegalArgumentException(
+                    "JPG 또는 PNG 이미지 파일만 업로드할 수 있습니다."
+            );
+        }
+
+        try (InputStream inputStream = file.getInputStream()) {
+            if (ImageIO.read(inputStream) == null) {
+                throw new IllegalArgumentException(
+                        "유효하지 않은 이미지 파일입니다."
+                );
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException(
+                    "이미지 파일을 읽을 수 없습니다."
+            );
+        }
     }
 }
