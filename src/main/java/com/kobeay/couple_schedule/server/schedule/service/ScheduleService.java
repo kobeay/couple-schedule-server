@@ -83,6 +83,14 @@ public class ScheduleService {
 
     @Transactional(readOnly = true)
     public List<ScheduleListResponse> getMonthlySchedules(Long userId, int year, int month) {
+        if (year < 1000 || year > 9999) {
+            throw new IllegalArgumentException("유효하지 않은 연도예요.");
+        }
+
+        if (month < 1 || month > 12) {
+            throw new IllegalArgumentException("유효하지 않은 월이에요.");
+        }
+
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new IllegalArgumentException("존재하지 않는 사용자입니다."));
 
