@@ -2,35 +2,64 @@ import { check, sleep } from 'k6';
 import { randomBytes } from 'k6/crypto';
 import exec from 'k6/execution';
 import http from 'k6/http';
+import { Counter } from 'k6/metrics';
 
-const baseUrl = 'http://localhost:8080';
+const baseUrl = (__ENV.BASE_URL || 'http://localhost:8080').replace(/\/$/, '');
+const deployed = baseUrl === 'https://dayring-server.onrender.com';
+if (!/^http:\/\/(localhost|127\.0\.0\.1):8080$/.test(baseUrl) &&
+    !(deployed && __ENV.ALLOW_DEPLOYED === 'true')) {
+  throw new Error('Use localhost:8080 or explicitly authorize the Dayring deployment.');
+}
 const users = Number(__ENV.USERS || '5');
-if (![5, 10, 20, 50].includes(users)) {
-  throw new Error('USERS must be 5, 10, 20, or 50.');
+if (![1, 5, 10, 20, 30, 50].includes(users)) {
+  throw new Error('USERS must be 1, 5, 10, 20, 30, or 50.');
+}
+const duration = __ENV.DURATION || '1m';
+const protectedUser = 66;
+const protectedEmail = 'test1@test.com';
+const protectedSchedules = [70, 71];
+const serverErrors = new Counter('dayring_server_errors');
+const timeouts = new Counter('dayring_timeouts');
+const protectionFailures = new Counter('dayring_protection_failures');
+const metricTags = {
+  readiness: ['render_readiness'],
+  setup: ['signup'],
+  load: ['login', 'profile', 'couple', 'monthly_schedules', 'create_schedule', 'update_schedule', 'delete_schedule'],
+  cleanup: ['login', 'cleanup_profile', 'delete_account'],
+};
+const breakdown = {};
+for (const [phase, names] of Object.entries(metricTags)) {
+  breakdown[`http_reqs{phase:${phase}}`] = ['count>=0'];
+  breakdown[`http_req_duration{phase:${phase}}`] = ['avg>=0'];
+  breakdown[`http_req_failed{phase:${phase}}`] = ['rate>=0'];
+  for (const name of names) {
+    const tags = `{phase:${phase},name:${name}}`;
+    breakdown[`http_reqs${tags}`] = [phase === 'load' ? 'count>0' : 'count>=0'];
+    breakdown[`http_req_duration${tags}`] = ['avg>=0'];
+    breakdown[`http_req_failed${tags}`] = ['rate>=0'];
+  }
 }
 
 export const options = {
+  summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
   scenarios: {
     dailing: {
       executor: 'constant-vus',
       vus: users,
-      duration: '1m',
+      duration,
       gracefulStop: '30s',
     },
   },
   setupTimeout: '5m',
   teardownTimeout: '10m',
   thresholds: {
-    'http_req_failed{phase:load}': ['rate<0.01'],
-    'http_req_duration{phase:load}': ['p(95)<=500'],
+    ...breakdown,
+    'http_req_failed{phase:load}': ['rate<0.01', { threshold: 'rate<0.05', abortOnFail: true, delayAbortEval: '10s' }],
+    'http_req_duration{phase:load}': ['p(95)<=500', { threshold: 'p(95)<=3000', abortOnFail: true, delayAbortEval: '10s' }],
     'checks{phase:load}': ['rate>0.99'],
-    'http_reqs{phase:load,name:login}': ['count>0'],
-    'http_reqs{phase:load,name:profile}': ['count>0'],
-    'http_reqs{phase:load,name:couple}': ['count>0'],
-    'http_reqs{phase:load,name:monthly_schedules}': ['count>0'],
-    'http_reqs{phase:load,name:create_schedule}': ['count>0'],
-    'http_reqs{phase:load,name:update_schedule}': ['count>0'],
-    'http_reqs{phase:load,name:delete_schedule}': ['count>0'],
+    'dayring_server_errors{phase:load}': [{ threshold: 'count<3', abortOnFail: true }],
+    'dayring_timeouts{phase:load}': [{ threshold: 'count<3', abortOnFail: true }],
+    dayring_protection_failures: ['count==0'],
   },
 };
 
@@ -43,13 +72,16 @@ function request(method, path, name, phase, body = null, token = null, expected 
   if (body !== null) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  return http.request(method, baseUrl + path, body === null ? null : JSON.stringify(body), {
+  const response = http.request(method, baseUrl + path, body === null ? null : JSON.stringify(body), {
     headers,
     tags: { name, phase },
     responseCallback: expected,
     redirects: 0,
-    timeout: '5s',
+    timeout: phase === 'load' ? '5s' : '30s',
   });
+  serverErrors.add(Number(response.status >= 500), { phase });
+  timeouts.add(Number(response.error_code === 1050), { phase });
+  return response;
 }
 
 function json(response) {
@@ -83,8 +115,20 @@ function randomHex(length) {
 function cleanup(accounts) {
   const remaining = [];
   for (const account of accounts) {
-    const token = login(account, 'cleanup');
+    let token = login(account, 'cleanup');
+    // A signup can finish on the server after the client has timed out.
+    for (const delay of account.signupUnconfirmed ? [3, 6] : []) {
+      if (token) break;
+      sleep(delay);
+      token = login(account, 'cleanup');
+    }
     if (!token) {
+      remaining.push(account.email);
+      continue;
+    }
+    const profile = json(request('GET', '/api/users/me', 'cleanup_profile', 'cleanup', null, token));
+    if (!ownsAccount(profile, account)) {
+      protectionFailures.add(1);
       remaining.push(account.email);
       continue;
     }
@@ -96,9 +140,35 @@ function cleanup(accounts) {
   return remaining;
 }
 
+function ownsAccount(profile, account) {
+  return profile?.email === account.email && profile.email.toLowerCase() !== protectedEmail &&
+    Number.isSafeInteger(profile.id) && profile.id !== protectedUser;
+}
+
+function waitForRender() {
+  const unauthorized = http.expectedStatuses(401);
+  const ready = () => request(
+    'GET', '/api/users/me', 'render_readiness', 'readiness', null, null, unauthorized,
+  ).status === 401;
+
+  const deadline = Date.now() + 90_000;
+  while (!ready()) {
+    if (Date.now() >= deadline) throw new Error('Render did not return HTTP 401 during wake-up.');
+    sleep(3);
+  }
+  sleep(30);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) sleep(2);
+    if (!ready()) throw new Error('Render did not sustain three consecutive HTTP 401 responses.');
+  }
+}
+
 export function setup() {
   const accounts = [];
-  const runId = randomHex(8);
+  const runId = __ENV.RUN_ID || randomHex(8);
+  if (!/^[a-f0-9]{16}$/.test(runId)) throw new Error('RUN_ID must be 16 lowercase hex characters.');
+  console.log(`Run ID: ${runId}`);
+  if (deployed) waitForRender();
   // Use the same Korean calendar date for writes and monthly lookups throughout the run.
   const date = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const [year, month] = date.split('-').map(Number);
@@ -119,7 +189,9 @@ export function setup() {
         continue;
       }
       // A timeout or 5xx may have occurred after the server saved the account.
-      if (response.status === 0 || response.status >= 500) accounts.push(account);
+      if (response.status === 0 || response.status >= 500) {
+        accounts.push({ ...account, signupUnconfirmed: true });
+      }
       throw new Error(`Signup request for ${account.email}: HTTP ${response.status}`);
     }
   } catch (error) {
@@ -128,7 +200,7 @@ export function setup() {
     throw error;
   }
 
-  return { accounts, date, year, month };
+  return { accounts, date, year, month, runId };
 }
 
 function think(min, max) {
@@ -149,7 +221,7 @@ function readMonthly(query, token) {
 function changeSchedule(data, query, userId) {
   const { idInTest, iterationInScenario } = exec.vu;
   const payload = {
-    title: `load-${idInTest}-${iterationInScenario}`,
+    title: `load-${data.runId}-${idInTest}-${iterationInScenario}`,
     date: data.date,
     startTime: '10:00:00',
     endTime: '10:30:00',
@@ -170,6 +242,10 @@ function changeSchedule(data, query, userId) {
   if (!check(id, { 'created schedule has one matching ID': Number.isSafeInteger }, {
     phase: load,
   })) return;
+  if (protectedSchedules.includes(id)) {
+    protectionFailures.add(1);
+    exec.test.abort('Protected schedule encountered.');
+  }
 
   const path = `/api/schedules/${id}`;
   think(1, 3);
@@ -198,8 +274,16 @@ export default function (data) {
   }
 
   const user = json(request('GET', '/api/users/me', 'profile', load, null, accessToken));
-  const ownsProfile = user?.email === account.email && Number.isSafeInteger(user.id);
+  const ownsProfile = ownsAccount(user, account);
   check(user, { 'profile belongs to this VU': () => ownsProfile }, { phase: load });
+  if (!ownsProfile) {
+    if (user) {
+      protectionFailures.add(1);
+      exec.test.abort('Unexpected account identity.');
+    }
+    think(2, 5);
+    return;
+  }
 
   think(0.7, 2);
   const couple = json(request('GET', '/api/couples/me', 'couple', load, null, accessToken));
@@ -209,7 +293,7 @@ export default function (data) {
   const query = `/api/schedules?year=${data.year}&month=${data.month}`;
   readMonthly(query, accessToken);
 
-  if (ownsProfile && exec.vu.iterationInScenario % 4 === 0) {
+  if (exec.vu.iterationInScenario % 4 === 0) {
     think(1, 3);
     changeSchedule(data, query, user.id);
   }
