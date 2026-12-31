@@ -41,5 +41,8 @@ out/
 .env.*
 !.env.example
 
+### Local Run Configurations ###
+.run/
+
 ### Credentials ###
 secrets/

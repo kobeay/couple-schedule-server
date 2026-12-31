@@ -1,0 +1,24 @@
+# Git
+.git
+.gitignore
+
+# Gradle
+.gradle/
+build/
+
+# IDE
+.idea/
+.run/
+.vscode/
+*.iml
+out/
+
+# Environment Variables
+.env
+.env.*
+
+# Credentials
+secrets/
+
+# Logs
+*.log
