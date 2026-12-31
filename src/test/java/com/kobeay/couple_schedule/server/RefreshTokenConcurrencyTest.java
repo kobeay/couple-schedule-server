@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class RefreshTokenConcurrencyTest {
 
-    private static final String TEST_PASSWORD = "123456";
+    private static final String TEST_PASSWORD = "Test1234!";
 
     @LocalServerPort
     private int port;
