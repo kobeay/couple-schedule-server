@@ -1,0 +1,14 @@
+package com.kobeay.couple_schedule.server.notification.entity;
+
+public enum NotificationType {
+    PERSONAL_SCHEDULE_CREATED,
+    PERSONAL_SCHEDULE_UPDATED,
+    PERSONAL_SCHEDULE_DELETED,
+
+    COUPLE_SCHEDULE_CREATED,
+    COUPLE_SCHEDULE_UPDATED,
+    COUPLE_SCHEDULE_DELETED,
+
+    PERSONAL_SCHEDULE_REMINDER,
+    COUPLE_SCHEDULE_REMINDER
+}
